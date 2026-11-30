@@ -92,6 +92,9 @@ func (cm *ConsensusModule) startElection() {
 
 				log.Printf("Node %d: received RequestVote to peer %d", cm.id, peerId)
 
+				if cm.state == Dead {
+					return
+				}
 				if reply.Term > cm.currentTerm {
 					log.Printf("Node %d: peer %d has higher term %d, stepping down", cm.id, peerId, reply.Term)
 					cm.becomeFollower(reply.Term)
@@ -168,8 +171,11 @@ func (cm *ConsensusModule) sendHeartbeatsFromLeader() {
 			if err := cm.server.Call(peerId, "raft.AppendEntries", &args, &reply); err == nil {
 				cm.mu.Lock()
 				defer cm.mu.Unlock()
-
 				log.Printf("Node %d: received heartbeat reply from peer %d", cm.id, peerId)
+
+				if cm.state == Dead {
+					return
+				}
 
 				if reply.Term > cm.currentTerm {
 					log.Printf("Node %d: peer %d has higher term %d, stepping down", cm.id, peerId, reply.Term)
@@ -183,8 +189,13 @@ func (cm *ConsensusModule) sendHeartbeatsFromLeader() {
 
 func (cm *ConsensusModule) becomeFollower(term int) {
 	cm.state = Follower
+	if term == cm.currentTerm {
+		log.Printf("Node %d: stepping down to follower for higher term %d", cm.id, term)
+	} else {
+		cm.votedFor = -1
+	}
 	cm.currentTerm = term
-	cm.votedFor = -1
+
 	cm.electionResetEvent = time.Now()
 
 	log.Printf("Node %d: became follower for term %d", cm.id, term)
@@ -194,4 +205,57 @@ func (cm *ConsensusModule) becomeFollower(term int) {
 func (cm *ConsensusModule) electionTimeout() time.Duration {
 	// Randomized election timeout between 150ms and 300ms
 	return time.Duration(150+rand.Intn(150)) * time.Millisecond
+}
+
+func (cm *ConsensusModule) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) error {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	if cm.state == Dead {
+		return nil
+	}
+
+	if args.Term > cm.currentTerm {
+		log.Printf("Node %d: received RequestVote with higher term %d, stepping down", cm.id, args.Term)
+		cm.becomeFollower(args.Term)
+
+	}
+
+	if args.Term == cm.currentTerm && (cm.votedFor == -1 || cm.votedFor == args.CandidateId) {
+		reply.VoteGranted = true
+		cm.votedFor = args.CandidateId
+		cm.electionResetEvent = time.Now()
+	} else {
+		reply.VoteGranted = false
+	}
+	reply.Term = cm.currentTerm
+	log.Printf("Node %d: received RequestVote from peer %d", cm.id, args.CandidateId)
+	return nil
+}
+
+func (cm *ConsensusModule) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesReply) error {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	if cm.state == Dead {
+		return nil
+	}
+
+	if args.Term > cm.currentTerm {
+		log.Printf("Node %d: received AppendEntries with higher term %d, stepping down", cm.id, args.Term)
+		cm.becomeFollower(args.Term)
+	}
+
+	reply.Success = false
+	if args.Term == cm.currentTerm {
+		if cm.state != Follower {
+			cm.becomeFollower(args.Term)
+		}
+		cm.electionResetEvent = time.Now()
+		reply.Success = true
+	}
+
+	reply.Term = cm.currentTerm
+	log.Printf("Node %d: received AppendEntries from peer %d", cm.id, args.LeaderId)
+	return nil
 }
